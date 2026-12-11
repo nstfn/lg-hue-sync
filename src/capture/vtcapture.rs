@@ -3,7 +3,7 @@ use libloading::{Library, Symbol};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tracing::{error, info, warn};
 
 use super::{CaptureError, CapturedFrame, NativeCaptureError, ScreenCapture};
@@ -103,7 +103,12 @@ impl VtCaptureApi {
             "Loading webOS libvtcapture driver from {}...",
             LIBVTCAPTURE_PATH
         );
+        let started = Instant::now();
         let api = unsafe { Self::load()? };
+        info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Loaded webOS capture library"
+        );
         Ok(VTCAPTURE_API.get_or_init(|| api))
     }
 
@@ -138,37 +143,6 @@ impl VtCaptureApi {
     }
 }
 
-/// A buffer address unchanged for this long means a frozen video pipe or a timing change.
-const STALE_BUFFER_TIMEOUT: Duration = Duration::from_secs(3);
-/// A longer gap between two reads proves nothing about the driver, so the window restarts.
-const STALE_BUFFER_MAX_GAP: Duration = Duration::from_secs(1);
-
-/// Detects a capture buffer address that stays the same for `STALE_BUFFER_TIMEOUT` of
-/// wall-clock time, read at least every `STALE_BUFFER_MAX_GAP`. Any address change resets it.
-#[derive(Debug, Default)]
-struct StaleBufferDetector {
-    last_addr: usize,
-    unchanged_since: Option<Instant>,
-    last_seen: Option<Instant>,
-}
-
-impl StaleBufferDetector {
-    /// Returns true once the same address has been read continuously for the timeout.
-    fn observe(&mut self, addr: usize, now: Instant) -> bool {
-        let gap_too_long = self
-            .last_seen
-            .is_none_or(|seen| now.saturating_duration_since(seen) > STALE_BUFFER_MAX_GAP);
-        self.last_seen = Some(now);
-        if addr != self.last_addr || gap_too_long {
-            self.last_addr = addr;
-            self.unchanged_since = Some(now);
-            return false;
-        }
-        self.unchanged_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= STALE_BUFFER_TIMEOUT)
-    }
-}
-
 /// Native libvtcapture driver implementation for LG webOS 6.x (LG C1 OLED).
 pub struct VtCapture {
     driver: *mut c_void,
@@ -177,8 +151,8 @@ pub struct VtCapture {
     height: u32,
     stride: u32,
     rgb_buffer: Vec<u8>,
+    nv12_stream: Option<std::sync::Arc<crate::frame_stream::Nv12Stream>>,
     is_stopped: bool,
-    stale_buffer: StaleBufferDetector,
     raw_stats_enabled: bool,
     last_raw_stats: Option<RawNv12Stats>,
     api: &'static VtCaptureApi,
@@ -287,7 +261,13 @@ impl VtCapture {
 
         unsafe {
             // 1. Create driver instance
+            info!("Calling vtCapture_create");
+            let started = Instant::now();
             let driver = fn_create();
+            info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "vtCapture_create returned"
+            );
             if driver.is_null() {
                 return Err(anyhow!("vtCapture_create returned NULL"));
             }
@@ -298,10 +278,17 @@ impl VtCapture {
             client_id[1] = b'0';
             let caller_id = CString::new("org.webosbrew.lg-hue-sync")?;
 
+            info!("Calling vtCapture_init");
+            let started = Instant::now();
             let ret_init = fn_init(
                 driver,
                 caller_id.as_ptr(),
                 client_id.as_mut_ptr() as *mut c_char,
+            );
+            info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                code = ret_init,
+                "vtCapture_init returned"
             );
             if ret_init != 0 {
                 fn_release(driver);
@@ -435,8 +422,8 @@ impl VtCapture {
                 height,
                 stride,
                 rgb_buffer: vec![0; rgb_size],
+                nv12_stream: None,
                 is_stopped: false,
-                stale_buffer: StaleBufferDetector::default(),
                 raw_stats_enabled: false,
                 last_raw_stats: None,
                 api,
@@ -560,6 +547,16 @@ pub(super) fn nv12_lengths(width: u32, height: u32, stride: u32) -> Result<(usiz
 }
 
 impl ScreenCapture for VtCapture {
+    fn supports_nv12_stream(&self) -> bool {
+        true
+    }
+
+    fn set_nv12_stream(&mut self, stream: &std::sync::Arc<crate::frame_stream::Nv12Stream>) {
+        if self.nv12_stream.is_none() {
+            self.nv12_stream = Some(std::sync::Arc::clone(stream));
+        }
+    }
+
     fn acquire_frame(&mut self) -> std::result::Result<CapturedFrame<'_>, CaptureError> {
         self.last_raw_stats = None;
         if self.is_stopped {
@@ -589,19 +586,7 @@ impl ScreenCapture for VtCapture {
             }));
         }
 
-        // Elapsed time, not a read count: the loop rate varies with the source FPS.
-        if self
-            .stale_buffer
-            .observe(buf_info.start_addr0 as usize, Instant::now())
-        {
-            warn!("Hardware capture buffer address unchanged for 3 s: resetting pipeline to prevent display mute...");
-            self.stop_stream();
-            return Err(CaptureError::RestartRequired {
-                backend: "libvtcapture",
-                reason: "buffer address unchanged for 3 s",
-            });
-        }
-
+        // A driver can update pixels in place. Its buffer address is not a frame counter.
         let (y_len, uv_len, _) = nv12_lengths(self.width, self.height, self.stride)?;
         let size1 = (!buf_info.start_addr1.is_null()).then_some(buf_info.size1);
         if let Err(error) = check_plane_sizes(buf_info.size0, size1, y_len, uv_len) {
@@ -613,6 +598,9 @@ impl ScreenCapture for VtCapture {
         let y_plane = unsafe { std::slice::from_raw_parts(buf_info.start_addr0, y_len) };
         if !buf_info.start_addr1.is_null() {
             let uv_plane = unsafe { std::slice::from_raw_parts(buf_info.start_addr1, uv_len) };
+            if let Some(stream) = &self.nv12_stream {
+                stream.publish(self.width, self.height, self.stride, y_plane, uv_plane);
+            }
             if self.raw_stats_enabled {
                 self.last_raw_stats = Some(central_nv12_stats(
                     self.width,
@@ -665,6 +653,8 @@ impl Drop for VtCapture {
     fn drop(&mut self) {
         unsafe {
             if !self.driver.is_null() {
+                let started = Instant::now();
+                info!("Releasing webOS capture driver");
                 let client_ptr = self.client_id.as_ptr() as *const c_char;
                 if !self.is_stopped {
                     (self.api.stop)(self.driver, client_ptr);
@@ -673,6 +663,10 @@ impl Drop for VtCapture {
                 }
                 (self.api.release)(self.driver);
                 self.driver = std::ptr::null_mut();
+                info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Released webOS capture driver"
+                );
             }
         }
     }
@@ -713,54 +707,10 @@ mod tests {
             let error = check_plane_sizes(size0, size1, 100, 50).unwrap_err();
             assert!(matches!(error, CaptureError::RestartRequired { .. }));
             assert!(matches!(
-                recovery.failed(&error, std::time::Instant::now()),
+                recovery.failed(&error, std::time::Instant::now(), false),
                 crate::capture::RecoveryAction::Restart(_)
             ));
         }
-    }
-
-    #[test]
-    fn stale_buffer_fires_only_after_three_seconds_of_one_address() {
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut detector = StaleBufferDetector::default();
-        assert!(!detector.observe(0x1000, at(0)));
-        for ms in (33..3000).step_by(33) {
-            assert!(!detector.observe(0x1000, at(ms)), "fired early at {ms} ms");
-        }
-        assert!(detector.observe(0x1000, at(3000)));
-    }
-
-    #[test]
-    fn stale_buffer_never_fires_while_the_address_changes() {
-        let start = Instant::now();
-        let mut detector = StaleBufferDetector::default();
-        // Three rotating buffers, read every 33 ms for 10 s.
-        for (i, ms) in (0..10_000u64).step_by(33).enumerate() {
-            let addr = 0x1000 + (i % 3) * 0x100;
-            assert!(!detector.observe(addr, start + Duration::from_millis(ms)));
-        }
-        // Even a change every 2.9 s keeps it quiet.
-        let mut detector = StaleBufferDetector::default();
-        for (i, ms) in (0..30_000u64).step_by(100).enumerate() {
-            let addr = 0x1000 + (i / 29 % 2) * 0x100;
-            assert!(!detector.observe(addr, start + Duration::from_millis(ms)));
-        }
-    }
-
-    #[test]
-    fn stale_buffer_restarts_its_window_after_a_read_gap() {
-        let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut detector = StaleBufferDetector::default();
-        assert!(!detector.observe(0x1000, at(0)));
-        assert!(!detector.observe(0x1000, at(500)));
-        // A 2.6 s pause between reads is no evidence of a frozen pipe.
-        assert!(!detector.observe(0x1000, at(3100)));
-        for ms in (3600..6100).step_by(500) {
-            assert!(!detector.observe(0x1000, at(ms)), "fired early at {ms} ms");
-        }
-        assert!(detector.observe(0x1000, at(6100)));
     }
 
     #[test]

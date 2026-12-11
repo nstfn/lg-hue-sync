@@ -1,8 +1,11 @@
 <script lang="ts">
   import CaptureLightingGauge from './CaptureLightingGauge.svelte';
+  import { request } from './api';
   import {
     diagnosticRate,
     diagnosticValue,
+    genreDiagnosticState,
+    genreLabels,
     snapshotState,
     type DiagnosticStatus,
   } from './diagnostics-types';
@@ -12,14 +15,28 @@
     receivedAt = 0,
     now = Date.now(),
     online = true,
+    active = false,
   }: {
     status: DiagnosticStatus | null;
     receivedAt?: number;
     now?: number;
     online?: boolean;
+    active?: boolean;
   } = $props();
 
   const unavailable = 'Unavailable';
+  let sampleError = $state('');
+  async function sample() {
+    try {
+      await request('/api/diagnostics/sample', undefined, 'POST');
+      sampleError = '';
+    } catch (error) {
+      sampleError = String(error);
+    }
+  }
+  $effect(() => {
+    if (active && online) void sample();
+  });
   const size = (width?: number | null, height?: number | null) =>
     width != null && height != null ? `${width} × ${height}` : unavailable;
   const dynamicRange = (hdr?: string | null) => (hdr === 'none' ? 'SDR' : diagnosticValue(hdr));
@@ -33,6 +50,7 @@
   let video = $derived(snapshotFresh && snapshot?.video?.available ? snapshot.video : undefined);
   let player = $derived(snapshotFresh && snapshot?.player?.available ? snapshot.player : undefined);
   let output = $derived(snapshotFresh && snapshot?.output?.available ? snapshot.output : undefined);
+  let genre = $derived(genreDiagnosticState(snapshot, now, online));
   let freshnessMessage = $derived(
     !freshness.available
       ? 'Signal information unavailable.'
@@ -44,6 +62,20 @@
   const sectionState = (available: boolean) =>
     freshness.stale ? 'Stale' : available ? 'Available' : unavailable;
   let cards = $derived([
+    {
+      id: 'genre',
+      title: 'LG genre analysis',
+      state: genre.state,
+      rows: [
+        ['LG selection', genre.category],
+        ...genreLabels.map((label, index) => [label, diagnosticValue(genre.scores?.[index])]),
+        [
+          'Last reply received',
+          genre.age === null ? unavailable : `${Math.floor(genre.age / 1000)} seconds ago`,
+        ],
+      ],
+      note: 'Read-only LG cached scores, not confidence percentages. Inference freshness is unknown. This panel does not enable LG AI or adjust lighting.',
+    },
     {
       id: 'display',
       title: 'Display output',
@@ -100,6 +132,8 @@
 </script>
 
 <CaptureLightingGauge {status} {receivedAt} {now} {online} />
+<button type="button" onclick={sample} disabled={!online}>Refresh diagnostics</button>
+{#if sampleError}<p role="alert">{sampleError}</p>{/if}
 <div class="diagnostics-heading">
   <h2>Input &amp; output diagnostics</h2>
   <p>{freshnessMessage}</p>

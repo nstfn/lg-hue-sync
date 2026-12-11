@@ -8,7 +8,7 @@ lightstrip (LCX002, 7 segments) behind it. There is no Hue Bridge: the lights go
 [Bifrost (nstfn)](https://github.com/nstfn/bifrost), a Hue bridge emulator on Zigbee2MQTT.
 
 This is a fork of [adeze/lg-hue-sync](https://github.com/adeze/lg-hue-sync). It is tuned for this
-TV and its owner's preferences, and it no longer follows upstream. Thanks to adeze for the daemon,
+TV and its owner's preferences, and it merges upstream releases for their fixes. Thanks to adeze for the daemon,
 the capture code and the dashboard this work starts from.
 
 ## What it does
@@ -20,7 +20,7 @@ changes every setting live.
 
 ## How this fork diverges
 
-Upstream base: `5ea246e`. This fork adds 42 commits of its own.
+Upstream base: `b7b85c8` (v1.5.1), merged after v1.1.0. This fork adds 45 commits of its own.
 
 - **Bridge emulator.** An opt-in emulated-bridge mode pairs with Bifrost: the self-signed
   certificate is pinned at pairing, pairing accepts LAN addresses only, a real Philips
@@ -45,11 +45,16 @@ Upstream base: `5ea246e`. This fork adds 42 commits of its own.
 - **CI.** Runs on every branch push and keeps the ARMv7 binary as an artifact (`960f1fd`,
   `0dc664d`).
 
-Upstream commits after `5ea246e` that this fork does not take:
+What the fork keeps from its own design after the v1.5.1 merge:
 
-- `aae6ba8` (Hue streaming, dashboard controls, Luna subscriptions for the TV state). Its TV
-  state source conflicts with our polling observer, which drives the lights-off at standby.
-- `6af96e7` (opt-in NV12 screen streaming and its viewer) and `f6099d8` (mime update).
+- **TV state source.** Upstream `aae6ba8` subscribes to the TV power, the foreground app and
+  the video output over Luna. Here, only the video output is a subscription: it drives the
+  upstream signal-transition hold and the capture retry during an HDMI format change. The
+  polling observer still reads the TV power and the source, and drives the lights-off at
+  standby.
+- **HTTP guards on the new endpoints.** The status and preview event streams, the NV12 and RGB
+  frame exports and the diagnostics sample go through the same Host, Origin, request and body
+  limits, and the connection cap, as the other routes.
 
 ## Build
 
@@ -57,7 +62,7 @@ Upstream commits after `5ea246e` that this fork does not take:
 cargo fmt --all -- --check
 cargo nextest run --locked
 cargo clippy --bin lg-hue-sync -- -D warnings
-bun install --cwd frontend --frozen-lockfile && make dashboard-check   # bun 1.4.4, as in CI
+bun install --cwd frontend --frozen-lockfile && make dashboard-check   # bun 1.4.5, as in CI
 ```
 
 The ARMv7 binary for the TV comes from CI (artifact `webos-armv7-release`, with

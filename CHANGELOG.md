@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Turn the Hue lights off when the TV goes to standby or the system shuts down. The bridge restores the lights' pre-stream state when our Entertainment stream stops, which usually left them on. The daemon now stops our stream first and waits until the stop completes, then sends `{"on":{"on":false}}` through CLIP v2 to each light the Entertainment configuration lists, over the verified HTTPS client, in at most 2 s. At a SIGTERM the order is: the 1 s system-state check, the stream stop (at most 4 s; a later stop skips the lights-off and logs it), then the lights-off, inside a 10 s stop timeout. After a standby lights-off only, a second pass 5 s later catches a late bridge restore: while the TV is still off and no application streams to the area, it re-reads the light states and turns off the lights still on, in at most 2 s, on a worker thread outside the main loop. It acts only when this application was the active streamer, never while another application streams and never with Hue sync off. A SIGTERM counts as a shutdown only when a 1 s bounded `systemctl is-system-running` reports `stopping`, or, without an answer, when the TV was last seen in standby; a service restart or upgrade with the TV on leaves the lights unchanged. The new `config.json` field `tv_off_lights` selects `"off"` (default) or `"restore"` (the previous behaviour).
 
 ### Changed
+- Merge upstream v1.5.1 (`b7b85c8`). Its capture recovery replaces the fork's stale buffer-address restart: a driver can update pixels in place. Only the video output status becomes a Luna subscription, for the signal-transition hold and the capture retry during an HDMI format change. The Luna observer still polls the TV power and the source once per round. The new status and preview event streams, frame exports and diagnostics sample sit behind the same HTTP guards as the other routes, and the web server ends the event streams at shutdown.
 - Sample Hue gradient-strip segments from the picture edge, like Ambilight. Each segment's position now projects from the picture centre onto the left, top or right edge (a ray towards the bottom goes to the nearer bottom corner). The segment reads a band there: a Gaussian along the edge (sigma 8 % of the side) and an inward decay (exp(-d / 6 %)), cut at 3 sigma and 3 depths. A grey border round a red centre no longer turns the strip red. Room lamps, Nanoleaf zones and manual rectangles keep their sampling. The sampler now builds its spatial weights once per frame size, active area and zone list, instead of on every frame.
 - Query the TV power state once per 2 s round instead of twice. The Luna observer now reads `getPowerState` every round, for power following and for the panel state the dashboard and the source policy use. The web server no longer polls it. A background round older than a dashboard `/api/display` read or change cannot undo it.
 
@@ -29,7 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `make deploy-config` and `deploy.sh --with-config` create the remote `config.json` with mode 600 under a temporary name, then move it into place.
 - `deploy.sh` and `make help` point to `daemon.log` for logs instead of `journalctl`, which does not receive the daemon output.
 - Load `libvtcapture` once per process. Each capture session used to open and close its own library handle, so every capture restart ran `dlclose` while driver threads could still run its code. Each session keeps its init, stop and release order.
-- The stale capture buffer check now measures time: it restarts capture when the buffer address stays the same for 3 s of continuous reads, not after 90 reads (3 s at 30 fps, while the log said 1.5 s). A gap of more than 1 s between reads restarts the window, and any address change resets it.
 - A Start that arrives in the same loop pass as a capture pause now restarts the capture and clears the fault, instead of running with the fault flag still set.
 - `POST /api/pair/hue` returns one generic error for every pairing failure. The connection and TLS errors differed, so a client could probe whether TCP 443 was open on any host. The daemon log keeps the cause.
 - The web server now closes a connection that does not send a complete request header within 10 s, and keeps at most 64 connections open. Graceful shutdown still works.
@@ -73,6 +73,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redact the Hue application key, the Hue client key and the Nanoleaf auth token from `Debug` output of the configuration.
 - Accept only a private (RFC 1918) or link-local IPv4 address for Nanoleaf pairing from the dashboard. Accept a Nanoleaf auth token only when it holds ASCII letters and digits, and build Nanoleaf addresses through `SocketAddr`, so an IPv6 address is always bracketed.
 - Request no webOS permissions for the launcher app (`requiredPermissions: []`). It only opens the local dashboard.
+
+## [1.5.1] - 2026-12-01
+
+- Keep the last light colours through reported HDMI timing and SDR, HDR10 or Dolby Vision changes. Resume on the first ready, non-black frame within the existing five-second hold.
+- Retry temporarily unavailable frames on the current capture session during a detected switch. Reused buffer addresses no longer trigger capture restarts.
+- Update Rust, dashboard, Home Assistant test and build dependencies.
+- Move the independent Hue and Nanoleaf sync switches to the top of the Home Assistant card, remove duplicate connection rows and links, and tighten the spacing between panels.
+
+## [1.5.0] - 2026-11-19
+
+- Give Screen sync and Display large switches on the Home Assistant card and remove its LG media player row.
+- Add horizontally draggable calibration dials and collapsible diagnostics that refresh after HDMI capture settles.
+- Include a Home Assistant automation blueprint to pause screen sync after sustained room brightness.
+
+## [1.4.3-beta.4] - 2026-11-13
+
+- Animate the selection indicator for the three Home Assistant ambient presets and request Companion app selection haptics.
+- Group the existing calibration sliders, processing switches, and save controls in Advanced tuning. The beta 3 TV daemon supports these controls.
+
+## [1.4.3-beta.3] - 2026-11-13
+
+- Add a Home Assistant Sections preset, ambient preset buttons, advanced tuning entities, linked LG TV controls, signal diagnostics and pipeline activity events.
+- Add optional MQTT status and availability publishing, independent of Bonjour.
+
+## [1.4.3-beta.2] - 2026-11-13
+
+- Show Hue sampling boxes and Nanoleaf perimeter segments over the Home Assistant HDMI preview.
+- Size the Home Assistant relay buffer for full preview frames.
+
+## [1.4.3-beta.1] - 2026-11-13
+
+- Add an opt-in live HDMI thumbnail to the Home Assistant QSync card using the existing TV preview stream.
+- The preview works with the existing 1.4.1 and 1.4.2 TV daemons.
+
+## [1.4.2] - 2026-11-13
+
+- Link QSync to its LG webOS TV in Home Assistant using the TV's registered MAC addresses.
+- Add optional Hue Bridge and Nanoleaf controller shortcuts to the QSync dashboard card. Choose the devices in setup or Reconfigure. This works with the 1.4.1 TV daemon.
+
+## [1.4.1] - 2026-11-13
+
+- Align the QSync daemon, webOS launcher, and Home Assistant integration versions.
+- Bundle the theme-aware QSync dashboard card, visualization controls, and diagnostics for Home Assistant.
+
+- Publish dashboard and Home Assistant status over server-sent events. Collect extended diagnostics on demand.
+- Add an opt-in live HDMI thumbnail preview.
+- Reuse cached video event data across capture ticks and log native capture initialization and release timings.
+- Update the TV daemon before updating in HACS if the installed daemon does not yet expose `/api/status/events`. The QSync 1.2.0 TV trial already supports this endpoint.
 
 ## [1.1.0] - 2026-11-03
 

@@ -92,7 +92,14 @@ impl CaptureRecovery {
         self.restarts
     }
 
-    pub fn failed(&mut self, error: &CaptureError, now: Instant) -> RecoveryAction {
+    /// `signal_transition` is true while the TV reports an HDMI timing or HDR format change:
+    /// unavailable frames then retry on the current session instead of restarting it.
+    pub fn failed(
+        &mut self,
+        error: &CaptureError,
+        now: Instant,
+        signal_transition: bool,
+    ) -> RecoveryAction {
         self.healthy_since = None;
         match error {
             CaptureError::InvalidFrame(_) => return RecoveryAction::Pause,
@@ -105,7 +112,7 @@ impl CaptureRecovery {
                     }
                 }
                 self.unavailable_frames = self.unavailable_frames.saturating_add(1);
-                if self.unavailable_frames < UNAVAILABLE_RETRY_FRAMES {
+                if signal_transition || self.unavailable_frames < UNAVAILABLE_RETRY_FRAMES {
                     return RecoveryAction::Retry;
                 }
             }
@@ -127,6 +134,10 @@ pub trait ScreenCapture {
     fn is_real_hardware(&self) -> bool {
         false
     }
+    fn supports_nv12_stream(&self) -> bool {
+        false
+    }
+    fn set_nv12_stream(&mut self, _stream: &std::sync::Arc<crate::frame_stream::Nv12Stream>) {}
 }
 
 pub use mock::MockCapture;
@@ -280,22 +291,22 @@ mod tests {
         for expected_delay in [750, 1500, 3000] {
             for _ in 0..3 {
                 assert_eq!(
-                    recovery.failed(&unavailable(11), now),
+                    recovery.failed(&unavailable(11), now, false),
                     RecoveryAction::Retry
                 );
             }
             assert_eq!(
-                recovery.failed(&unavailable(11), now),
+                recovery.failed(&unavailable(11), now, false),
                 restart_ms(expected_delay)
             );
             // One valid frame must not erase the backoff for a flapping source.
             recovery.frame_received(now);
         }
         // Former limit: the fourth restart used to pause capture until a manual Start.
-        assert_eq!(recovery.failed(&transition(), now), restart_ms(6000));
+        assert_eq!(recovery.failed(&transition(), now, false), restart_ms(6000));
         recovery.frame_received(now);
         recovery.frame_received(now + Duration::from_secs(30));
-        assert_eq!(recovery.failed(&transition(), now), restart_ms(750));
+        assert_eq!(recovery.failed(&transition(), now, false), restart_ms(750));
     }
 
     #[test]
@@ -305,7 +316,7 @@ mod tests {
         let mut restarts = 0;
         for _ in 0..100 {
             for _ in 0..UNAVAILABLE_RETRY_FRAMES {
-                match recovery.failed(&unavailable(13), now) {
+                match recovery.failed(&unavailable(13), now, false) {
                     RecoveryAction::Pause => panic!("unavailable frames must not pause capture"),
                     RecoveryAction::Restart(delay) => {
                         assert!(delay <= RESTART_MAX_DELAY);
@@ -325,7 +336,10 @@ mod tests {
         let mut recovery = running_recovery(now);
         let expected = [750, 1500, 3000, 6000, 12000, 16000, 16000, 16000];
         for (attempt, delay) in expected.into_iter().enumerate() {
-            assert_eq!(recovery.failed(&transition(), now), restart_ms(delay));
+            assert_eq!(
+                recovery.failed(&transition(), now, false),
+                restart_ms(delay)
+            );
             assert_eq!(recovery.restart_attempt(), attempt as u32 + 1);
         }
     }
@@ -335,7 +349,10 @@ mod tests {
         let start = Instant::now();
         let mut recovery = running_recovery(start);
         for delay in [750, 1500, 3000] {
-            assert_eq!(recovery.failed(&transition(), start), restart_ms(delay));
+            assert_eq!(
+                recovery.failed(&transition(), start, false),
+                restart_ms(delay)
+            );
         }
         // The first frame after restarts reports the recovery once.
         assert_eq!(recovery.frame_received(start), Some(3));
@@ -343,14 +360,20 @@ mod tests {
             recovery.frame_received(start + Duration::from_secs(29)),
             None
         );
-        assert_eq!(recovery.failed(&transition(), start), restart_ms(6000));
+        assert_eq!(
+            recovery.failed(&transition(), start, false),
+            restart_ms(6000)
+        );
         assert_eq!(recovery.frame_received(start), Some(1));
         assert_eq!(
             recovery.frame_received(start + Duration::from_secs(30)),
             None
         );
         assert_eq!(recovery.restart_attempt(), 0);
-        assert_eq!(recovery.failed(&transition(), start), restart_ms(750));
+        assert_eq!(
+            recovery.failed(&transition(), start, false),
+            restart_ms(750)
+        );
     }
 
     #[test]
@@ -360,47 +383,80 @@ mod tests {
         for step in 0..100 {
             let now = start + Duration::from_millis(step * 99);
             assert_eq!(
-                recovery.failed(&unavailable(13), now),
+                recovery.failed(&unavailable(13), now, false),
                 RecoveryAction::Retry
             );
         }
         let expired = start + FIRST_FRAME_GRACE;
         for _ in 0..3 {
             assert_eq!(
-                recovery.failed(&unavailable(13), expired),
+                recovery.failed(&unavailable(13), expired, false),
                 RecoveryAction::Retry
             );
         }
-        assert_eq!(recovery.failed(&unavailable(13), expired), restart_ms(750));
+        assert_eq!(
+            recovery.failed(&unavailable(13), expired, false),
+            restart_ms(750)
+        );
 
         // A restarted session gets the grace again but keeps the backoff.
         recovery.session_started();
         let restarted = expired + Duration::from_secs(1);
         for _ in 0..10 {
             assert_eq!(
-                recovery.failed(&unavailable(13), restarted),
+                recovery.failed(&unavailable(13), restarted, false),
                 RecoveryAction::Retry
             );
         }
         let expired = restarted + FIRST_FRAME_GRACE;
         for _ in 0..3 {
             assert_eq!(
-                recovery.failed(&unavailable(13), expired),
+                recovery.failed(&unavailable(13), expired, false),
                 RecoveryAction::Retry
             );
         }
-        assert_eq!(recovery.failed(&unavailable(13), expired), restart_ms(1500));
+        assert_eq!(
+            recovery.failed(&unavailable(13), expired, false),
+            restart_ms(1500)
+        );
 
         // After a healthy frame, outages count at once.
         recovery.session_started();
         assert_eq!(recovery.frame_received(expired), Some(2));
         for _ in 0..3 {
             assert_eq!(
-                recovery.failed(&unavailable(13), expired),
+                recovery.failed(&unavailable(13), expired, false),
                 RecoveryAction::Retry
             );
         }
-        assert_eq!(recovery.failed(&unavailable(13), expired), restart_ms(3000));
+        assert_eq!(
+            recovery.failed(&unavailable(13), expired, false),
+            restart_ms(3000)
+        );
+    }
+
+    #[test]
+    fn signal_transition_defers_only_unavailable_buffer_restarts() {
+        let now = Instant::now();
+        let mut recovery = running_recovery(now);
+        for _ in 0..10 {
+            assert_eq!(
+                recovery.failed(&unavailable(12), now, true),
+                RecoveryAction::Retry
+            );
+        }
+        assert_eq!(
+            recovery.failed(&unavailable(12), now, false),
+            restart_ms(750)
+        );
+        assert_eq!(
+            recovery.failed(
+                &CaptureError::InvalidFrame(anyhow::anyhow!("invalid plane")),
+                now,
+                true
+            ),
+            RecoveryAction::Pause
+        );
     }
 
     #[test]
@@ -409,23 +465,26 @@ mod tests {
         let mut recovery = running_recovery(now);
         for _ in 0..3 {
             assert_eq!(
-                recovery.failed(&unavailable(-5), now),
+                recovery.failed(&unavailable(-5), now, false),
                 RecoveryAction::Retry
             );
         }
         recovery.frame_received(now);
         assert_eq!(
-            recovery.failed(&unavailable(-5), now),
+            recovery.failed(&unavailable(-5), now, false),
             RecoveryAction::Retry
         );
         let source = anyhow::Error::new(std::io::Error::from_raw_os_error(22))
             .context("NV12 dimensions invalid");
         let invalid = CaptureError::from(source);
-        assert_eq!(recovery.failed(&invalid, now), RecoveryAction::Pause);
+        assert_eq!(recovery.failed(&invalid, now, false), RecoveryAction::Pause);
         // Other invalid frames still pause, even during the first-frame grace.
         let mut fresh = CaptureRecovery::default();
         let short_chroma = CaptureError::from(anyhow::anyhow!("no NV12 chroma plane"));
-        assert_eq!(fresh.failed(&short_chroma, now), RecoveryAction::Pause);
+        assert_eq!(
+            fresh.failed(&short_chroma, now, false),
+            RecoveryAction::Pause
+        );
         assert!(std::error::Error::source(&invalid).is_some());
         if let CaptureError::InvalidFrame(source) = invalid {
             assert_eq!(

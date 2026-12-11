@@ -31,6 +31,19 @@ reporting `paused`. Hardware release still requires on-TV verification. Resume c
 while intentionally paused retains that pause and does not acquire hardware. An explicit
 Start or Restart retries a capture fault. Standby startup does not initialize capture.
 
+`src/tv_events.rs` maintains the video-output subscription through the bounded Luna
+transport. A latest-value watch channel deduplicates unchanged replies; only a
+disconnected or refused stream uses a bounded query fallback and reconnect attempts.
+The foreground source and the TV power come from `src/observer.rs` (fork), which polls
+them off the frame loop every 2 s and reads `getPowerState` once per round. A panel
+reading applies only if its round started after the last dashboard display read or
+change. MAIN HDMI video events also supply diagnostics.
+A separate five-second transition hold preserves successful output across known
+signal changes, without feeding held colours into sampling history. It ends on a ready,
+non-black frame, timeout, lost feed or policy pause. Expired holds cannot be rearmed by
+further format churn until picture recovery or an explicit reset. Cached Hue packets
+retain their RGB/XY encoding and are cleared for stop, layout refresh and reconfiguration.
+
 `src/hue/reconnect.rs` serializes Hue activation, DTLS connection and cleanup on a dedicated
 worker. Generation checks discard results superseded by stop, disable or area changes; retries
 do not block Nanoleaf or command processing. DTLS handshakes share a five-second deadline;
@@ -73,6 +86,9 @@ footprints with separable Gaussian weights around their saved Hue centres; multi
 gradient channels and legacy/manual rectangles retain their existing geometry. Reported
 Hue rectangles reflect the expanded footprint. Room fixtures smooth brightness and normalised
 colour separately, at 60% of the ordinary response clock, with colour alpha capped at 0.25.
+Room highlight influence is additionally scaled by mean-to-maximum regional luminance,
+so sparse bright samples cannot overwhelm a dark footprint and bypass its black gate.
+Perimeter highlight weighting is unchanged; genuinely bright neutral regions remain valid.
 Scene cuts still use the existing step limit. Regional black gating uses 1.2-times the configured
 threshold to wake from black and 0.8-times to remain lit; Strict black still turns gated output off.
 Whole-screen black interruptions use a shared hold/fade guard before regional processing:

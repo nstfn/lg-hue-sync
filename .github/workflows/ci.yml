@@ -23,7 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         with:
-          tool: nextest@0.9.146
+          tool: nextest@0.9.152
       - run: python3 scripts/check_release.py
       - run: python3 scripts/test_native_toolchain.py
       - run: cargo fmt --all -- --check
@@ -31,11 +31,18 @@ jobs:
       - run: cargo clippy --bin lg-hue-sync -- -D warnings
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: bun install --cwd frontend --frozen-lockfile
       - run: make dashboard-check
       - name: Verify embedded dashboard matches sources
         run: git diff --exit-code -- src/web/ui.html
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Test Home Assistant integration
+        run: |
+          python -m pip install homeassistant==2026.11.3
+          python integrations/home-assistant/smoke_test.py
 
   webos-target:
     runs-on: ubuntu-latest
@@ -54,7 +61,7 @@ jobs:
           cp target/armv7-unknown-linux-gnueabi/release/lg-hue-sync release/lg-hue-sync-armv7
           # Bare file names, so `shasum -c SHA256SUMS` works inside the downloaded folder.
           (cd release && sha256sum lg-hue-sync-armv7 > SHA256SUMS)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:
           name: webos-armv7-release
@@ -70,7 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 scripts/check_release.py --tag "${GITHUB_REF_NAME}"
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: webos-armv7-release
           path: release
@@ -84,4 +91,8 @@ jobs:
             found { print }
           ' CHANGELOG.md > release-notes.md
           test -s release-notes.md
-          gh release create "${GITHUB_REF_NAME}" release/* --verify-tag --title "LG Hue Sync ${GITHUB_REF_NAME}" --notes-file release-notes.md
+          release_flags=()
+          if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+          gh release create "${GITHUB_REF_NAME}" release/* --verify-tag --title "LG Hue Sync ${GITHUB_REF_NAME}" --notes-file release-notes.md "${release_flags[@]}"

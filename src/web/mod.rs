@@ -1,6 +1,7 @@
 mod bonjour;
 mod diagnostics;
 mod guards;
+pub(crate) mod mqtt;
 mod preview;
 pub mod server;
 

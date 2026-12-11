@@ -22,6 +22,8 @@ def load_versions() -> dict[str, str]:
     cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     app = json.loads((ROOT / "webos-app/appinfo.json").read_text(encoding="utf-8"))
+    integration_path = "custom_components/lg_hue_sync/manifest.json"
+    integration = json.loads((ROOT / integration_path).read_text(encoding="utf-8"))
     package = next(
         item for item in lock["package"] if item["name"] == cargo["package"]["name"]
     )
@@ -29,6 +31,7 @@ def load_versions() -> dict[str, str]:
         "Cargo.toml": cargo["package"]["version"],
         "Cargo.lock": package["version"],
         "webos-app/appinfo.json": app["version"],
+        integration_path: integration["version"],
     }
 
 
@@ -38,7 +41,8 @@ def main() -> None:
     args = parser.parse_args()
 
     versions = load_versions()
-    unique = set(versions.values())
+    launcher_version = versions["webos-app/appinfo.json"]
+    unique = {version for path, version in versions.items() if path != "webos-app/appinfo.json"}
     if len(unique) != 1:
         raise SystemExit(
             "release versions differ: "
@@ -48,6 +52,8 @@ def main() -> None:
     version = unique.pop()
     if not SEMVER.fullmatch(version):
         raise SystemExit(f"invalid semantic version: {version}")
+    if launcher_version != re.split(r"[-+]", version, maxsplit=1)[0]:
+        raise SystemExit(f"webOS launcher version {launcher_version} does not match {version}")
 
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     if f"## [{version}]" not in changelog:

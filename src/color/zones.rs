@@ -366,8 +366,15 @@ impl ColorProcessor {
 
     /// Mean and highlight blend that `process` starts from, before the gate and transforms.
     fn blend_target(&self, mean: FloatColor, peak: FloatColor, max_luma: f32) -> FloatColor {
-        if self.peak_weight > 0.0 && max_luma > 0.0 {
-            mean.lerp(peak, self.peak_weight)
+        // A room bulb represents the region: sparse highlights must not turn a
+        // mostly black footprint into a bright, neutral target before black gating.
+        let peak_weight = if self.room_response && max_luma > 0.0 {
+            self.peak_weight * (mean.luminance() / max_luma).clamp(0.0, 1.0)
+        } else {
+            self.peak_weight
+        };
+        if peak_weight > 0.0 && max_luma > 0.0 {
+            mean.lerp(peak, peak_weight)
         } else {
             mean
         }
@@ -918,28 +925,17 @@ impl ZoneSampler {
             }
         }
 
-        // Require symmetry within 6 pixels to avoid false positives from dark shadows
-        let y_min = if top_bar_height >= 4
-            && (top_bar_height as i32 - bottom_bar_height as i32).abs() <= 6
-        {
-            top_bar_height as f32 / height as f32
-        } else {
-            0.0
-        };
-
-        let y_max = if bottom_bar_height >= 4
-            && (top_bar_height as i32 - bottom_bar_height as i32).abs() <= 6
-        {
-            (height - bottom_bar_height) as f32 / height as f32
-        } else {
-            1.0
-        };
+        // Thin bars can differ by a row after downscaling. Crop only paired edges.
+        let thinner_bar = top_bar_height.min(bottom_bar_height);
+        let tolerance = if thinner_bar < 4 { 1 } else { 6 };
+        if thinner_bar < 2 || top_bar_height.abs_diff(bottom_bar_height) > tolerance {
+            return Some(ActiveRect::default());
+        }
 
         Some(ActiveRect {
-            x_min: 0.0,
-            x_max: 1.0,
-            y_min,
-            y_max,
+            y_min: top_bar_height as f32 / height as f32,
+            y_max: (height - bottom_bar_height) as f32 / height as f32,
+            ..ActiveRect::default()
         })
     }
 
@@ -1170,6 +1166,60 @@ fn limit_color_step(current: FloatColor, target: FloatColor, max_step: f32) -> F
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparse_white_highlights_cannot_wake_a_black_room_region() {
+        let mut sample = crate::color::sampling::RegionSample::default();
+        for _ in 0..1000 {
+            sample.add(RgbColor::new(0, 0, 0), 1.0);
+        }
+        for _ in 0..20 {
+            sample.add(RgbColor::new(255, 255, 255), 1.0);
+        }
+        let (mean, highlight, max_luma) = sample.finish();
+        let mut edge = ColorProcessor::new(0.35, false, 1.1, 0.025);
+        edge.set_peak_weight(0.4);
+        edge.set_saturation_boost(1.8);
+        edge.set_hdr_tone_mapping(true);
+        edge.set_strict_blackout(true);
+        edge.set_max_color_step(12);
+        let room = edge.for_room();
+        assert!(mean.luminance() < 0.025 * 0.8);
+        assert_eq!(highlight.to_rgb(), RgbColor::new(255, 255, 255));
+        for current in [FloatColor::default(), FloatColor::new(100.0, 20.0, 0.0)] {
+            for cut in [false, true] {
+                assert_eq!(
+                    room.process(mean, highlight, max_luma, current, cut, REFERENCE_FRAME),
+                    FloatColor::default(),
+                    "sparse highlight must not defeat the regional black gate"
+                );
+            }
+        }
+        // Perimeter highlights retain their independent response.
+        assert!(
+            edge.process(
+                mean,
+                highlight,
+                max_luma,
+                FloatColor::default(),
+                false,
+                REFERENCE_FRAME
+            )
+            .luminance()
+                > 0.0
+        );
+        // A genuinely bright neutral region remains allowed to produce white.
+        let white = FloatColor::new(200.0, 200.0, 200.0);
+        let lit = room.process(
+            white,
+            white,
+            white.luminance(),
+            FloatColor::default(),
+            false,
+            REFERENCE_FRAME,
+        );
+        assert!(lit.r > 0.0 && lit.r == lit.g && lit.g == lit.b);
+    }
+
     #[test]
     fn room_response_is_gentler_than_edges_and_keeps_black_immediate() {
         let mut edge = ColorProcessor::new(0.35, false, 1.0, 0.0);
@@ -1405,6 +1455,38 @@ mod tests {
             .expect("a bright centre is evidence of bars");
         assert_eq!(rect.y_min, 0.25); // 4 / 16 = 0.25
         assert_eq!(rect.y_max, 0.75); // 12 / 16 = 0.75
+    }
+
+    #[test]
+    fn letterbox_detection_crops_paired_thin_bars() {
+        let (width, height) = (320, 180);
+        for (top, bottom) in [
+            (6, 6),
+            (4, 3),
+            (3, 4),
+            (2, 2),
+            (4, 0),
+            (4, 1),
+            (8, 2),
+            (0, 0),
+        ] {
+            let stride = width as usize * 4;
+            let mut data = vec![0; stride * height as usize];
+            data[top * stride..(height as usize - bottom) * stride].fill(100);
+            let expected = match (top, bottom) {
+                (6, 6) | (4, 3) | (3, 4) | (2, 2) => ActiveRect {
+                    y_min: top as f32 / height as f32,
+                    y_max: (height as usize - bottom) as f32 / height as f32,
+                    ..ActiveRect::default()
+                },
+                _ => ActiveRect::default(),
+            };
+            assert_eq!(
+                ZoneSampler::detect_active_rect(&data, width, height, false),
+                Some(expected),
+                "top={top}, bottom={bottom}"
+            );
+        }
     }
 
     #[test]

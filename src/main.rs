@@ -2,6 +2,7 @@ mod capture;
 mod capture_source;
 mod color;
 mod config;
+mod frame_stream;
 mod hue;
 mod local_http;
 mod luna;
@@ -9,6 +10,7 @@ mod nanoleaf;
 mod observer;
 mod runtime;
 mod setup;
+mod tv_events;
 mod tv_power;
 mod video_mode;
 mod web;
@@ -825,7 +827,12 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         .capture_hardware
         .store(capture.is_real_hardware(), Ordering::Relaxed);
 
+    let mut tv_events = tv_events::TvEvents::start(shutdown.clone());
     let web_shutdown = CancellationToken::new();
+    let mqtt_task = config
+        .mqtt
+        .clone()
+        .map(|settings| shared_state.start_mqtt(settings, web_shutdown.clone()));
     let web_tasks = match start_web_server(
         8088,
         config.bonjour_enabled,
@@ -847,6 +854,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     let mut auto_tv_power = config.auto_tv_power;
 
     let mut last_channels: Vec<(u8, (u16, u16, u16))> = Vec::new();
+    let mut last_channels_use_xy = current_use_xy;
     let mut last_nanoleaf_colors: Vec<RgbColor> = Vec::new();
     let mut last_heartbeat = tokio::time::Instant::now();
     let mut last_nanoleaf_heartbeat = tokio::time::Instant::now();
@@ -856,6 +864,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     if !capture.is_real_hardware() {
         capture_retry.failure();
     }
+    let mut signal_hold = tv_events::SignalTransitionHold::default();
     let mut capture_recovery = CaptureRecovery::default();
     let mut capture_faulted = false;
     let mut last_tv_power_warning = tokio::time::Instant::now() - Duration::from_secs(30);
@@ -899,6 +908,8 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
         watchdog.tick();
 
+        let video = update_video_status(&mut tv_events, &shared_state);
+        signal_hold.observe(video.as_deref(), std::time::Instant::now());
         luna.set_source_fps(config.fps == 0 && pipeline_state == PipelineState::Running);
         let observed = luna.take();
         if let Some(source) = observed
@@ -972,6 +983,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         }
 
         if hue_status.blocked {
+            last_channels.clear();
             hue_dtls = None;
             hue_reconnect.request(None);
             shared_state.hue_connected.store(false, Ordering::Relaxed);
@@ -1000,6 +1012,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             if !capture_faulted {
                 shared_state.set_sync_state(SyncState::Stopping, None);
             }
+            signal_hold.reset();
+            last_channels.clear();
+            last_nanoleaf_colors.clear();
             release_capture(&mut capture);
             if let Some(sampler) = &mut hue_sampler {
                 sampler.reset_black_frame();
@@ -1041,6 +1056,8 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
             while running.load(Ordering::SeqCst) {
                 tokio::time::sleep(watchdog.pause_poll_period()).await;
+                // Keep the dashboard's video snapshot fresh while the pipeline is paused.
+                update_video_status(&mut tv_events, &shared_state);
                 pending_commands.receive(&mut command_rx);
                 source_policy.manual_request(pending_commands.manual_running.take());
                 source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
@@ -1466,6 +1483,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         }
 
         if std::mem::take(&mut pending_commands.sync_bridge) && hue_active {
+            last_channels.clear();
             hue_status.blocked = true;
             hue_status.needs_refresh = true;
             shared_state.hue_connected.store(false, Ordering::Relaxed);
@@ -1662,6 +1680,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
         // 4. Check for pipeline restart request from Web UI
         if std::mem::take(&mut pending_commands.reconfigure) {
+            signal_hold.reset();
+            last_channels.clear();
+            last_nanoleaf_colors.clear();
             info!("Device credentials saved; restarting daemon to load the new configuration.");
             break;
         }
@@ -1764,96 +1785,159 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         }
 
         let hardware_frame = capture.is_real_hardware();
+        capture.set_nv12_stream(&shared_state.nv12_stream);
+        shared_state
+            .nv12_supported
+            .store(capture.supports_nv12_stream(), Ordering::Relaxed);
         match capture.acquire_frame() {
             Ok(frame) => {
                 if hardware_frame {
                     shared_state.preview.publish(&frame);
+                    shared_state.stream_frames.publish(&frame);
                     let now = std::time::Instant::now();
                     if let Some(restarts) = capture_recovery.frame_received(now) {
                         info!("Capture recovered after {restarts} restart(s).");
                     }
                     shared_state.set_sync_state(SyncState::Running, None);
                 }
-                let mut is_scene_cut = false;
-
-                if !hue_sync_enabled && nanoleaf_sync_enabled {
-                    nanoleaf_only_frame_count += 1;
-                    let global =
-                        frame_average(frame.data, frame.width, frame.height, frame.is_bgra);
-                    is_scene_cut =
-                        nanoleaf_only_frame_count > 1 && global.delta(nanoleaf_only_global) > 0.35;
-                    nanoleaf_only_global = global;
-                    if config.letterbox_detection
-                        && (nanoleaf_only_frame_count == 1
-                            || nanoleaf_only_frame_count.is_multiple_of(15))
+                let holding_transition = signal_hold.pending()
+                    && calibration_pattern(&shared_state).is_none()
+                    && signal_hold.hold_frame(
+                        !hardware_frame
+                            || color::black_frame::is_black_frame(
+                                frame.data,
+                                frame.width,
+                                frame.height,
+                            ),
+                        std::time::Instant::now(),
+                    );
+                if holding_transition {
+                    // Replay only this running session's output. Never feed held colours
+                    // back into sampling/smoothing history or manufacture absent channels.
+                    if hue_active
+                        && hue_sync_enabled
+                        && !hue_status.blocked
+                        && !last_channels.is_empty()
+                        && last_heartbeat.elapsed() >= Duration::from_millis(500)
                     {
-                        if let Some(ref mut sampler) = nanoleaf_sampler {
-                            sampler.set_active_rect(nanoleaf_only_letterbox.observe(
-                                ZoneSampler::detect_active_rect(
-                                    frame.data,
-                                    frame.width,
-                                    frame.height,
-                                    frame.is_bgra,
-                                ),
-                            ));
+                        last_heartbeat = tokio::time::Instant::now();
+                        if let (Some(dtls), Some(builder)) =
+                            (&mut hue_dtls, &mut hue_packet_builder)
+                        {
+                            let packet = if last_channels_use_xy {
+                                builder.build_xy_packet(&last_channels)
+                            } else {
+                                builder.build_rgb_packet(&last_channels)
+                            };
+                            if dtls.send(&packet).is_ok() {
+                                emitted_light_update = true;
+                            } else {
+                                hue_dtls = None;
+                                shared_state.hue_connected.store(false, Ordering::Relaxed);
+                            }
                         }
                     }
-                }
-
-                // 1. Process Philips Hue entertainment zones
-                if hue_active && hue_sync_enabled {
-                    if let (Some(ref mut sampler), Some(ref mut dtls), Some(ref mut builder)) =
-                        (&mut hue_sampler, &mut hue_dtls, &mut hue_packet_builder)
+                    if nanoleaf_active
+                        && nanoleaf_sync_enabled
+                        && !last_nanoleaf_colors.is_empty()
+                        && last_nanoleaf_heartbeat.elapsed() >= Duration::from_millis(500)
                     {
-                        let (sampled_zones, cut) = sampler.sample_frame_precise(
-                            frame.data,
-                            frame.width,
-                            frame.height,
-                            frame.is_bgra,
-                        );
-                        is_scene_cut = cut;
-
-                        let active_rect = sampler.active_rect();
-                        if let Some(ref mut nl_s) = nanoleaf_sampler {
-                            nl_s.set_active_rect(active_rect);
-                        }
-
-                        let calibration = calibration_pattern(&shared_state);
-                        let sampled_zones: Vec<(u8, FloatColor)> = calibration
-                            .map(|pattern| {
-                                calibration_zone_colors(pattern, &config.zones)
-                                    .into_iter()
-                                    .map(|(channel_id, color)| (channel_id, color.into()))
-                                    .collect()
-                            })
-                            .unwrap_or(sampled_zones);
-                        // Trim and convert to 16 bits from the fractional state, with one
-                        // factor for all channels so highlights keep their hue.
-                        let channels: Vec<(u8, (u16, u16, u16))> = sampled_zones
-                            .iter()
-                            .map(|(channel_id, color)| {
-                                let scaled = if calibration.is_some() {
-                                    *color
-                                } else {
-                                    color.trim(current_hue_brightness)
-                                };
-                                if calibration.is_none() && current_use_xy {
-                                    (*channel_id, scaled.to_xy_u16(color::HueGamut::GamutC))
-                                } else {
-                                    (*channel_id, scaled.to_u16())
+                        last_nanoleaf_heartbeat = tokio::time::Instant::now();
+                        if let Some(streamer) = &mut nanoleaf_streamer {
+                            if last_nanoleaf_colors.len() == streamer.panel_count() {
+                                match streamer.send_frame(&last_nanoleaf_colors, 0) {
+                                    Ok(()) => emitted_light_update = true,
+                                    Err(_) => {
+                                        shared_state
+                                            .nanoleaf_connected
+                                            .store(false, Ordering::Relaxed);
+                                    }
                                 }
-                            })
-                            .collect();
+                            }
+                        }
+                    }
+                } else {
+                    let mut is_scene_cut = false;
 
-                        // Share live sampled Hue colors with Web UI
-                        *shared_state.live_hue_colors.write().unwrap() = sampled_zones
-                            .iter()
-                            .map(|(channel_id, color)| (*channel_id, color.to_rgb()))
-                            .collect();
+                    if !hue_sync_enabled && nanoleaf_sync_enabled {
+                        nanoleaf_only_frame_count += 1;
+                        let global =
+                            frame_average(frame.data, frame.width, frame.height, frame.is_bgra);
+                        is_scene_cut = nanoleaf_only_frame_count > 1
+                            && global.delta(nanoleaf_only_global) > 0.35;
+                        nanoleaf_only_global = global;
+                        if config.letterbox_detection
+                            && (nanoleaf_only_frame_count == 1
+                                || nanoleaf_only_frame_count.is_multiple_of(15))
+                        {
+                            if let Some(ref mut sampler) = nanoleaf_sampler {
+                                sampler.set_active_rect(nanoleaf_only_letterbox.observe(
+                                    ZoneSampler::detect_active_rect(
+                                        frame.data,
+                                        frame.width,
+                                        frame.height,
+                                        frame.is_bgra,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
 
-                        // Adaptive deadband throttling for Hue Bridge
-                        let is_virtually_identical =
-                            if !last_channels.is_empty() && last_channels.len() == channels.len() {
+                    // 1. Process Philips Hue entertainment zones
+                    if hue_active && hue_sync_enabled {
+                        if let (Some(ref mut sampler), Some(ref mut dtls), Some(ref mut builder)) =
+                            (&mut hue_sampler, &mut hue_dtls, &mut hue_packet_builder)
+                        {
+                            let (sampled_zones, cut) = sampler.sample_frame_precise(
+                                frame.data,
+                                frame.width,
+                                frame.height,
+                                frame.is_bgra,
+                            );
+                            is_scene_cut = cut;
+
+                            let active_rect = sampler.active_rect();
+                            if let Some(ref mut nl_s) = nanoleaf_sampler {
+                                nl_s.set_active_rect(active_rect);
+                            }
+
+                            let calibration = calibration_pattern(&shared_state);
+                            let sampled_zones: Vec<(u8, FloatColor)> = calibration
+                                .map(|pattern| {
+                                    calibration_zone_colors(pattern, &config.zones)
+                                        .into_iter()
+                                        .map(|(channel_id, color)| (channel_id, color.into()))
+                                        .collect()
+                                })
+                                .unwrap_or(sampled_zones);
+                            // Trim and convert to 16 bits from the fractional state, with one
+                            // factor for all channels so highlights keep their hue.
+                            let channels: Vec<(u8, (u16, u16, u16))> = sampled_zones
+                                .iter()
+                                .map(|(channel_id, color)| {
+                                    let scaled = if calibration.is_some() {
+                                        *color
+                                    } else {
+                                        color.trim(current_hue_brightness)
+                                    };
+                                    if calibration.is_none() && current_use_xy {
+                                        (*channel_id, scaled.to_xy_u16(color::HueGamut::GamutC))
+                                    } else {
+                                        (*channel_id, scaled.to_u16())
+                                    }
+                                })
+                                .collect();
+
+                            // Share live sampled Hue colors with Web UI
+                            *shared_state.live_hue_colors.write().unwrap() = sampled_zones
+                                .iter()
+                                .map(|(channel_id, color)| (*channel_id, color.to_rgb()))
+                                .collect();
+
+                            // Adaptive deadband throttling for Hue Bridge
+                            let is_virtually_identical = if !last_channels.is_empty()
+                                && last_channels.len() == channels.len()
+                            {
                                 last_channels.iter().zip(&channels).all(
                                     |((left_id, (a1, a2, a3)), (right_id, (b1, b2, b3)))| {
                                         left_id == right_id
@@ -1866,123 +1950,128 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                                 false
                             };
 
-                        let should_send = if config.adaptive_throttling {
-                            if is_virtually_identical {
-                                if last_heartbeat.elapsed() >= Duration::from_millis(500) {
+                            let should_send = if config.adaptive_throttling {
+                                if is_virtually_identical {
+                                    if last_heartbeat.elapsed() >= Duration::from_millis(500) {
+                                        last_heartbeat = tokio::time::Instant::now();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
                                     last_heartbeat = tokio::time::Instant::now();
                                     true
-                                } else {
-                                    false
                                 }
                             } else {
-                                last_heartbeat = tokio::time::Instant::now();
                                 true
-                            }
-                        } else {
-                            true
-                        };
-
-                        if should_send {
-                            let packet = if calibration.is_none() && current_use_xy {
-                                builder.build_xy_packet(&channels)
-                            } else {
-                                builder.build_rgb_packet(&channels)
                             };
 
-                            if let Err(e) = dtls.send(&packet) {
-                                shared_state.hue_connected.store(false, Ordering::Relaxed);
-                                error!("Failed to send DTLS HueStream packet: {}", e);
-                                hue_dtls = None;
-                            } else {
-                                hue_retry.success();
-                                shared_state.hue_connected.store(true, Ordering::Relaxed);
-                                emitted_light_update = true;
+                            if should_send {
+                                let packet = if calibration.is_none() && current_use_xy {
+                                    builder.build_xy_packet(&channels)
+                                } else {
+                                    builder.build_rgb_packet(&channels)
+                                };
+
+                                if let Err(e) = dtls.send(&packet) {
+                                    shared_state.hue_connected.store(false, Ordering::Relaxed);
+                                    error!("Failed to send DTLS HueStream packet: {}", e);
+                                    hue_dtls = None;
+                                } else {
+                                    hue_retry.success();
+                                    shared_state.hue_connected.store(true, Ordering::Relaxed);
+                                    emitted_light_update = true;
+                                }
+                                last_channels_use_xy = calibration.is_none() && current_use_xy;
+                                last_channels = channels;
                             }
-                            last_channels = channels;
                         }
                     }
-                }
 
-                // 2. Process Nanoleaf 4D TV perimeter lightstrip
-                if nanoleaf_active && nanoleaf_sync_enabled {
-                    if let (Some(ref mut nl_sampler), Some(ref mut nl_streamer)) =
-                        (&mut nanoleaf_sampler, &mut nanoleaf_streamer)
-                    {
-                        let nl_colors = nl_sampler.sample_frame(
-                            frame.data,
-                            frame.width,
-                            frame.height,
-                            frame.is_bgra,
-                            is_scene_cut,
-                        );
-                        let nl_colors = calibration_pattern(&shared_state)
-                            .map(|pattern| calibration_perimeter_colors(pattern, nl_colors.len()))
-                            .unwrap_or(nl_colors);
+                    // 2. Process Nanoleaf 4D TV perimeter lightstrip
+                    if nanoleaf_active && nanoleaf_sync_enabled {
+                        if let (Some(ref mut nl_sampler), Some(ref mut nl_streamer)) =
+                            (&mut nanoleaf_sampler, &mut nanoleaf_streamer)
+                        {
+                            let nl_colors = nl_sampler.sample_frame(
+                                frame.data,
+                                frame.width,
+                                frame.height,
+                                frame.is_bgra,
+                                is_scene_cut,
+                            );
+                            let nl_colors = calibration_pattern(&shared_state)
+                                .map(|pattern| {
+                                    calibration_perimeter_colors(pattern, nl_colors.len())
+                                })
+                                .unwrap_or(nl_colors);
 
-                        // Share live sampled Nanoleaf colors with Web UI
-                        *shared_state.live_nanoleaf_colors.write().unwrap() = nl_colors.clone();
-                        let nanoleaf_changed = colors_changed(&last_nanoleaf_colors, &nl_colors);
-                        let should_send = !config.adaptive_throttling
-                            || nanoleaf_changed
-                            || last_nanoleaf_heartbeat.elapsed() >= Duration::from_millis(500);
-                        if should_send {
-                            last_nanoleaf_heartbeat = tokio::time::Instant::now();
-                            if let Err(e) = nl_streamer.send_frame(&nl_colors, 0) {
-                                shared_state
-                                    .nanoleaf_connected
-                                    .store(false, Ordering::Relaxed);
-                                warn!(
+                            // Share live sampled Nanoleaf colors with Web UI
+                            *shared_state.live_nanoleaf_colors.write().unwrap() = nl_colors.clone();
+                            let nanoleaf_changed =
+                                colors_changed(&last_nanoleaf_colors, &nl_colors);
+                            let should_send = !config.adaptive_throttling
+                                || nanoleaf_changed
+                                || last_nanoleaf_heartbeat.elapsed() >= Duration::from_millis(500);
+                            if should_send {
+                                last_nanoleaf_heartbeat = tokio::time::Instant::now();
+                                if let Err(e) = nl_streamer.send_frame(&nl_colors, 0) {
+                                    shared_state
+                                        .nanoleaf_connected
+                                        .store(false, Ordering::Relaxed);
+                                    warn!(
                                 "Nanoleaf UDP frame send error ({}). Triggering external control refresh...",
                                 e
                             );
-                                if nanoleaf_retry.ready() {
-                                    if let Some(ref n_cfg) = config.nanoleaf {
-                                        match nanoleaf::enable_external_control(
-                                            &n_cfg.ip,
-                                            &n_cfg.auth_token,
-                                        ) {
-                                            Ok(port) => {
-                                                info!(
+                                    if nanoleaf_retry.ready() {
+                                        if let Some(ref n_cfg) = config.nanoleaf {
+                                            match nanoleaf::enable_external_control(
+                                                &n_cfg.ip,
+                                                &n_cfg.auth_token,
+                                            ) {
+                                                Ok(port) => {
+                                                    info!(
                                                 "[+] Re-enabled Nanoleaf external control on UDP port {}.",
                                                 port
                                             );
-                                                match NanoleafUdpStreamer::new(
-                                                    &n_cfg.ip,
-                                                    port,
-                                                    nl_streamer.panel_ids().to_vec(),
-                                                ) {
-                                                    Ok(new_streamer) => {
-                                                        *nl_streamer = new_streamer;
-                                                        nanoleaf_retry.success();
-                                                    }
-                                                    Err(recreate_err) => {
-                                                        let delay = nanoleaf_retry.failure();
-                                                        error!(
+                                                    match NanoleafUdpStreamer::new(
+                                                        &n_cfg.ip,
+                                                        port,
+                                                        nl_streamer.panel_ids().to_vec(),
+                                                    ) {
+                                                        Ok(new_streamer) => {
+                                                            *nl_streamer = new_streamer;
+                                                            nanoleaf_retry.success();
+                                                        }
+                                                        Err(recreate_err) => {
+                                                            let delay = nanoleaf_retry.failure();
+                                                            error!(
                                                         "Failed to recreate Nanoleaf streamer: {}. Retrying in {:.1}s.",
                                                         recreate_err,
                                                         delay.as_secs_f32()
                                                     );
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            Err(ext_err) => {
-                                                let delay = nanoleaf_retry.failure();
-                                                error!(
+                                                Err(ext_err) => {
+                                                    let delay = nanoleaf_retry.failure();
+                                                    error!(
                                                 "Failed to refresh Nanoleaf external control: {}. Retrying in {:.1}s.",
                                                 ext_err,
                                                 delay.as_secs_f32()
                                             );
+                                                }
                                             }
                                         }
                                     }
+                                } else {
+                                    nanoleaf_retry.success();
+                                    shared_state
+                                        .nanoleaf_connected
+                                        .store(true, Ordering::Relaxed);
+                                    last_nanoleaf_colors = nl_colors;
+                                    emitted_light_update = true;
                                 }
-                            } else {
-                                nanoleaf_retry.success();
-                                shared_state
-                                    .nanoleaf_connected
-                                    .store(true, Ordering::Relaxed);
-                                last_nanoleaf_colors = nl_colors;
-                                emitted_light_update = true;
                             }
                         }
                     }
@@ -1990,7 +2079,8 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             }
             Err(e) => {
                 shared_state.set_sync_state(SyncState::Recovering, Some(e.to_string()));
-                let delay = match capture_recovery.failed(&e, std::time::Instant::now()) {
+                let now = std::time::Instant::now();
+                let delay = match capture_recovery.failed(&e, now, signal_hold.active(now)) {
                     RecoveryAction::Retry => {
                         if !runtime::wait_for_capture_retry(frame_interval, &shutdown).await {
                             break 'sync_loop;
@@ -2023,10 +2113,13 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                     .capture_hardware
                     .store(false, Ordering::Relaxed);
 
-                // Clear/black out Nanoleaf during video transition
-                if let Some(ref mut ns) = nanoleaf_streamer {
-                    let black = vec![RgbColor::new(0, 0, 0); ns.panel_count()];
-                    let _ = ns.send_frame(&black, 0);
+                // Black out Nanoleaf, unless the TV reported a signal change: its hold keeps
+                // the last colours.
+                if !signal_hold.active(std::time::Instant::now()) {
+                    if let Some(ref mut ns) = nanoleaf_streamer {
+                        let black = vec![RgbColor::new(0, 0, 0); ns.panel_count()];
+                        let _ = ns.send_frame(&black, 0);
+                    }
                 }
 
                 if !runtime::wait_for_capture_retry(delay, &shutdown).await {
@@ -2149,7 +2242,11 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     signal_task.abort();
     let _ = signal_task.await;
     pending_commands.shutdown(command_rx);
+    tv_events.close().await;
     web_shutdown.cancel();
+    if let Some(task) = mqtt_task {
+        let _ = task.await;
+    }
     if let Some(tasks) = web_tasks {
         tasks.close();
         tasks.wait().await;
@@ -2254,6 +2351,24 @@ fn recheck_tv_off_lights(config: &Config, application_id: Option<&str>) {
     if let Err(error) = spawned {
         warn!("TV standby second pass: Hue lights unchanged, no worker thread: {error}");
     }
+}
+
+/// Publishes the newest video output status for the dashboard and diagnostics. The TV power and
+/// source come from the Luna observer instead, which polls `getPowerState` once per round.
+fn update_video_status(
+    events: &mut tv_events::TvEvents,
+    shared: &SharedState,
+) -> Option<Arc<serde_json::Value>> {
+    let snapshot = events.snapshot();
+    let mut video = shared.video_status.write().unwrap();
+    if match (&*video, &snapshot) {
+        (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+        (None, None) => false,
+        _ => true,
+    } {
+        *video = snapshot.clone();
+    }
+    snapshot
 }
 
 async fn run_test_pattern(config_path: PathBuf) -> Result<()> {
